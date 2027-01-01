@@ -36,6 +36,8 @@
 //! | `file:`, `files:` | files only |
 //! | `folder:`, `folders:`, `dir:` | directories only |
 //! | `size:<n>` | allocated size in bytes (see below) |
+//! | `dm:<date>`, `datemodified:` | when it was last written |
+//! | `dc:<date>`, `datecreated:` | when it was created |
 //! | `len:<n>` | name length in characters |
 //! | `parents:<n>` | how many directories deep |
 //! | `root:` | directly under the drive root |
@@ -51,12 +53,21 @@
 //! `100..200`. Sizes accept `kb mb gb tb` (1024-based) and Everything's named
 //! buckets (`empty tiny small medium large huge gigantic`).
 //!
+//! Dates are local time, year first: `2024`, `2024-12`, `2024-12-01`,
+//! `2024-12-01T09:30`; or `today`, `yesterday`, `thismonth`, `lastmonth`,
+//! `thisyear`, `lastyear` (calendar ones, all of them) and `last7days`,
+//! `last12hours`, `last30mins`, `last2weeks` (back from now). Each is the whole
+//! span it names, so `dm:2024-12` is that month and `dm:>2024-12` starts when it
+//! ends. The comparisons and `a..b` are the ones numbers have; see [`date`](super::date).
+//!
 //! # What this index cannot answer
 //!
-//! - **Dates** (`dm:` `dc:` `da:` `dr:` and their dupe forms). The MFT
-//!   enumeration this index is built from returns names, parents and attributes
-//!   but not timestamps. Reading those means parsing raw `$STANDARD_INFORMATION`
-//!   records, which is a different piece of work, not a query-language one.
+//! - **`da:`**, the last-access date, and `dr:`, the last-run one. Reading a
+//!   file leaves nothing in the journal, so the first would be wrong a minute
+//!   after the index was built; the second is not NTFS's to give.
+//! - **A date nobody has read** satisfies neither `dm:` nor `dc:`. The size pass
+//!   reads them, so they are missing where `ef status` says sizes are, and for
+//!   the second or two a new file waits to be stat'ed.
 //! - **`size:` is *allocated* size**, in whole clusters, because that is what
 //!   the size pass collects for `ef du`. A 1-byte file reports one cluster.
 //! - **`attrib:`** knows only what the index stores: directory and reparse
@@ -73,6 +84,7 @@ use std::collections::BinaryHeap;
 use memchr::memmem;
 use rayon::prelude::*;
 
+use super::date::{self, Clock};
 use super::{flags, fold, Index};
 
 /// The rank class for a hit whose name matches the term somewhere other than at its start,
@@ -161,6 +173,10 @@ pub enum Term {
     Parents(Num),
     /// Allocated size in bytes.
     Size(Num),
+    /// Last written, in seconds since 1970.
+    Modified(Num),
+    /// Created, likewise.
+    Created(Num),
     /// Child counts.
     Children(ChildKind, Num),
     /// This directory contains a child matching `child_pats[i]`.
@@ -298,6 +314,8 @@ fn tokenize(input: &str) -> Vec<Tok> {
 
 struct Parser<'a> {
     toks: &'a [Tok],
+    /// What `today` and a local date mean while this query is read.
+    clock: &'a Clock,
     pos: usize,
     q: Query,
     /// How many `!` operators this token sits under. Words recorded while non-zero are
@@ -323,9 +341,15 @@ struct Parser<'a> {
 
 /// Parse a query. Never fails; see the module note on mid-keystroke input.
 pub fn parse(input: &str) -> Query {
+    parse_at(input, &crate::localtime::clock())
+}
+
+/// [`parse`] with the time and the zone given, for tests of `dm:` and `dc:`.
+pub fn parse_at(input: &str, clock: &Clock) -> Query {
     let toks = tokenize(input);
     let mut p = Parser {
         toks: &toks,
+        clock,
         pos: 0,
         q: Query::default(),
         negated: 0,
@@ -614,6 +638,8 @@ impl Parser<'_> {
             "len" => Term::Len(num(val)?),
             "parents" => Term::Parents(num(val)?),
             "size" => Term::Size(size(val)?),
+            "dm" | "datemodified" => Term::Modified(date::date(val, self.clock)?),
+            "dc" | "datecreated" => Term::Created(date::date(val, self.clock)?),
             "childcount" => Term::Children(ChildKind::Any, num(val)?),
             "childfilecount" => Term::Children(ChildKind::Files, num(val)?),
             "childfoldercount" => Term::Children(ChildKind::Folders, num(val)?),
@@ -976,6 +1002,12 @@ impl CPat {
     }
 }
 
+/// Whether a date satisfies a predicate. One that nobody has read satisfies none: it is stored as
+/// `0`, which would otherwise answer every `dm:<2000` on the volume.
+fn dated(secs: u32, n: &Num) -> bool {
+    secs != 0 && n.test(u64::from(secs))
+}
+
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
@@ -1219,6 +1251,8 @@ enum CExpr {
     Len(Num),
     Parents(Num),
     Size(Num),
+    Modified(Num),
+    Created(Num),
     Children(ChildKind, Num),
     HasChild(usize),
     Attrib(u16, bool),
@@ -1436,6 +1470,8 @@ fn cost(e: &CExpr) -> (u8, i64) {
         | CExpr::Len(_)
         | CExpr::Parents(_)
         | CExpr::Size(_)
+        | CExpr::Modified(_)
+        | CExpr::Created(_)
         | CExpr::Empty
         | CExpr::Dupe
         | CExpr::Children(..)
@@ -1505,6 +1541,8 @@ impl Index {
                 Term::Len(n) => CExpr::Len(*n),
                 Term::Parents(n) => CExpr::Parents(*n),
                 Term::Size(n) => CExpr::Size(*n),
+                Term::Modified(n) => CExpr::Modified(*n),
+                Term::Created(n) => CExpr::Created(*n),
                 Term::Children(k, n) => CExpr::Children(*k, *n),
                 Term::HasChild(i) => CExpr::HasChild(*i),
                 Term::Attrib(m, w) => CExpr::Attrib(*m, *w),
@@ -1738,6 +1776,8 @@ impl Index {
                 let clusters = self.alloc_clusters.get(id as usize).copied().unwrap_or(0);
                 n.test(clusters as u64 * self.cluster_bytes as u64)
             }
+            CExpr::Modified(n) => dated(self.times[id as usize].modified, n),
+            CExpr::Created(n) => dated(self.times[id as usize].created, n),
             CExpr::Children(kind, n) => {
                 let Some(c) = aux.children.as_ref() else {
                     return false;
@@ -2098,6 +2138,8 @@ mod tests {
                 Term::Len(n) => format!("len:{n:?}"),
                 Term::Parents(n) => format!("parents:{n:?}"),
                 Term::Size(n) => format!("size:{n:?}"),
+                Term::Modified(n) => format!("dm:{n:?}"),
+                Term::Created(n) => format!("dc:{n:?}"),
                 Term::Children(k, n) => format!("children:{k:?}:{n:?}"),
                 Term::HasChild(i) => format!("child#{i}"),
                 Term::Attrib(m, w) => format!("attrib:{m}:{w}"),

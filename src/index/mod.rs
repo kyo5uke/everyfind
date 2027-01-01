@@ -6,6 +6,7 @@
 
 mod arena;
 mod build;
+pub mod date;
 mod du;
 pub mod fold;
 mod mutate;
@@ -20,6 +21,8 @@ use memchr::memmem;
 use rayon::prelude::*;
 
 pub use build::{build_from_volume, empty_index};
+
+use crate::volume::{FileStat, FileTimes};
 
 /// NTFS root directory file reference number.
 pub const ROOT_FRN: u64 = 5;
@@ -100,10 +103,13 @@ pub struct Index {
     /// Count of tombstoned (`DEAD`) entries, for the rebuild trigger.
     dead_entries: usize,
     /// M5 `ef du`: per-entry on-disk allocated size in **clusters** (parallel to `entries`,
-    /// `+4 B/entry`). Populated by the fail-soft [`enum_sizes`](crate::volume::UsnVolume::enum_sizes)
+    /// `+4 B/entry`). Populated by the fail-soft [`enum_stats`](crate::volume::UsnVolume::enum_stats)
     /// pass (keyed by FRN); 0 until set. Kept in lockstep with `entries` on every push.
     #[serde(default)]
     alloc_clusters: Vec<u32>,
+    /// `dm:` / `dc:`: when each entry was last written and created (parallel to `entries`,
+    /// `+8 B/entry`). From the same pass, with the same rules; "not known" until set.
+    times: Vec<FileTimes>,
     /// Bytes per NTFS cluster, for converting `alloc_clusters` to bytes (M5).
     #[serde(default = "default_cluster_bytes")]
     cluster_bytes: u32,
@@ -214,12 +220,12 @@ impl Index {
     /// Start the size pass over: forget which entries have been measured, and record the
     /// cluster size the incoming numbers are denominated in.
     ///
-    /// For a caller about to re-run [`enum_sizes`] against an index that already exists: a
+    /// For a caller about to re-run [`enum_stats`] against an index that already exists: a
     /// resumed snapshot whose sizes are missing. Whatever the pass does not reach this time
     /// is then counted as unsized again, rather than passing for measured on the strength of
     /// an earlier run.
     ///
-    /// [`enum_sizes`]: crate::volume::UsnVolume::enum_sizes
+    /// [`enum_stats`]: crate::volume::UsnVolume::enum_stats
     pub fn restart_size_pass(&mut self, cluster_bytes: u32) {
         self.cluster_bytes = cluster_bytes;
         for e in &mut self.entries {
@@ -260,17 +266,29 @@ impl Index {
         self.entries[id as usize].parent = parent;
     }
 
-    /// Attach the allocated size (in clusters) for `frn` to its entry, if that FRN is indexed
-    /// (M5 size pass: fail-soft, keyed by FRN). Sets [`flags::SIZE_TRUNCATED`] when `truncated`.
+    /// Attach what the M5 size pass read for `frn` to its entry, if that FRN is indexed: the
+    /// allocated size (in clusters) and the dates, whichever it has. Fail-soft, keyed by FRN.
+    /// Sets [`flags::SIZE_TRUNCATED`] when the size is a lower bound.
     /// FRNs not in the index (NTFS system metafiles) are ignored (validated on the T: fixture).
-    pub fn set_size(&mut self, frn: u64, alloc_clusters: u32, truncated: bool) {
-        if let Some(&id) = self.frn_to_id.get(&frn) {
-            self.alloc_clusters[id as usize] = alloc_clusters;
+    pub fn set_stat(&mut self, frn: u64, stat: FileStat) {
+        let Some(&id) = self.frn_to_id.get(&frn) else {
+            return;
+        };
+        if let Some((clusters, truncated)) = stat.size {
+            self.alloc_clusters[id as usize] = clusters;
             if truncated {
                 self.entries[id as usize].flags |= flags::SIZE_TRUNCATED;
             }
             self.mark_sized(id);
         }
+        if let Some(times) = stat.times {
+            self.times[id as usize] = times;
+        }
+    }
+
+    /// When `id` was last written and when it was created; a `0` is a date nobody has read.
+    pub fn times(&self, id: u32) -> FileTimes {
+        self.times[id as usize]
     }
 
     /// Reconstructed path of a live `frn` (for the live size refresh), or `None` if it is not indexed or
@@ -280,7 +298,18 @@ impl Index {
         (self.entries[id as usize].flags & flags::DEAD == 0).then(|| self.path(id))
     }
 
-    /// Live-refresh the allocated size of `frn`. Unlike [`set_size`](Self::set_size) it
+    /// Live-refresh `frn` from a stat of it: [`update_size`](Self::update_size) for the size, and
+    /// the dates as they are.
+    pub fn update_stat(&mut self, frn: u64, stat: FileStat) {
+        if let Some((clusters, truncated)) = stat.size {
+            self.update_size(frn, clusters, truncated);
+        }
+        if let (Some(times), Some(&id)) = (stat.times, self.frn_to_id.get(&frn)) {
+            self.times[id as usize] = times;
+        }
+    }
+
+    /// Live-refresh the allocated size of `frn`. Unlike [`set_stat`](Self::set_stat) it
     /// clears [`flags::SIZE_TRUNCATED`] when the file is no longer oversize. Like it, it marks
     /// the entry [`flags::SIZED`]: a file created after the build has a size from the moment
     /// a stat answers for it, and is not among the [unsized](Self::unsized_files) after that.

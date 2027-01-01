@@ -20,7 +20,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
-use super::{JournalError, JournalInfo, RawRecord, UsnEvent, UsnVolume};
+use super::{FileStat, FileTimes, JournalError, JournalInfo, RawRecord, UsnEvent, UsnVolume};
 
 // Stable, documented Win32 constants, defined locally to keep the windows-sys feature
 // surface minimal (matches the probe).
@@ -36,7 +36,11 @@ const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 /// `FILE_INFO_BY_HANDLE_CLASS::FileIdInfo`: VolumeSerialNumber@0 + 128-bit FileId@8.
 const FILE_ID_INFO: i32 = 18;
-/// `FILE_INFO_BY_HANDLE_CLASS::FileStandardInfo`: AllocationSize@0 + EndOfFile@8 + NumberOfLinks.
+/// `FILE_INFO_BY_HANDLE_CLASS::FileBasicInfo`: CreationTime@0 + LastAccessTime@8 +
+/// LastWriteTime@16 + ChangeTime@24 + FileAttributes@32.
+const FILE_BASIC_INFO: i32 = 0;
+/// `FILE_INFO_BY_HANDLE_CLASS::FileStandardInfo`: AllocationSize@0 + EndOfFile@8 +
+/// NumberOfLinks@16 + DeletePending@20 + Directory@21.
 const FILE_STANDARD_INFO: i32 = 1;
 
 const FSCTL_QUERY_USN_JOURNAL: u32 = 0x0009_00f4;
@@ -64,7 +68,7 @@ const FRN_MASK: u64 = (1u64 << 48) - 1;
 /// Byte offset (`FILE_BEGIN`) for `SetFilePointerEx`.
 const FILE_BEGIN: u32 = 0;
 
-/// NTFS geometry from `FSCTL_GET_NTFS_VOLUME_DATA`, used by the M5 size pass (`enum_sizes`) and
+/// NTFS geometry from `FSCTL_GET_NTFS_VOLUME_DATA`, used by the M5 size pass (`enum_stats`) and
 /// the capacity `size_hint`.
 #[derive(Clone, Copy, Debug)]
 struct VolData {
@@ -299,7 +303,7 @@ impl Win32Volume {
     /// The volume's geometry: sector, cluster and file-record sizes, and where `$MFT` starts.
     ///
     /// Read once per open handle, because none of it can change while the handle is open and
-    /// asking is not free: this is a `DeviceIoControl`, and `alloc_clusters` calls it to learn
+    /// asking is not free: this is a `DeviceIoControl`, and `stat` calls it to learn
     /// one number, once per file. The live size refresh stats up to 4,096 files a poll, so an
     /// uncached read meant 4,096 extra round trips into the filesystem every second on a
     /// machine that was merely compiling something.
@@ -568,7 +572,7 @@ fn parse_mft_extents(runs: &[u8], out: &mut Vec<(u64, u64)>) {
 /// as a size is worse than reporting nothing: measured on this volume, a 20.5 GiB directory of
 /// model files came out as `0.0 B` and the whole of `C:` as 596.9 GiB against 838.3 GiB really
 /// used, while `ef status` said 99.99% of entries had a size. Telling the three cases apart is
-/// what lets [`Win32Volume::enum_sizes`] add the pieces back together.
+/// what lets [`Win32Volume::enum_stats`] add the pieces back together.
 #[derive(Debug, PartialEq, Eq)]
 enum RecordSize {
     /// A base record holding all of its own runs: this is the whole answer for that file.
@@ -583,26 +587,29 @@ enum RecordSize {
     Absent,
 }
 
-/// Read one FILE record's contribution to a file's allocated size.
-fn record_size(rec: &[u8]) -> RecordSize {
+/// Read one FILE record: its contribution to a file's allocated size, and the file's dates if
+/// this is the record that has them.
+fn read_record(rec: &[u8]) -> (RecordSize, Option<FileTimes>) {
     // 40, not 24: `rd_u64(rec, 32)` below reads the base-record reference. The old bound was
-    // wrong and only safe because `enum_sizes` refuses a volume whose record size is under 42.
+    // wrong and only safe because `enum_stats` refuses a volume whose record size is under 42.
     if rec.len() < 40 || &rec[0..4] != b"FILE" {
-        return RecordSize::Absent;
+        return (RecordSize::Absent, None);
     }
     if rd_u16(rec, 22) & 0x0001 == 0 {
-        return RecordSize::Absent; // not in use
+        return (RecordSize::Absent, None); // not in use
     }
 
-    // Both facts from one walk. This runs once per MFT record - six million times on a normal
+    // Every fact from one walk. This runs once per MFT record - six million times on a normal
     // volume - so asking the same attributes twice, once for the runs and once for the list,
     // is a second pass over the whole MFT for a bool. `attributes` only yields slices of 8
     // bytes or more, so the type field is always there to read. Resident data lives inside the
     // record and occupies no clusters, which is why it contributes nothing here.
     let mut clusters = 0u64;
     let mut listed = false;
+    let mut times = None;
     for attr in attributes(rec) {
         match rd_u32(attr, 0) {
+            0x10 => times = standard_times(attr),
             0x20 => listed = true,
             0x80 => {
                 if let Some(runs) = unnamed_data_runs(attr) {
@@ -615,13 +622,25 @@ fn record_size(rec: &[u8]) -> RecordSize {
 
     let base = rd_u64(rec, 32) & FRN_MASK;
     if base != 0 {
-        return RecordSize::Extension { base, clusters };
+        // `$STANDARD_INFORMATION` never leaves the base record.
+        return (RecordSize::Extension { base, clusters }, None);
     }
-    if listed {
+    let size = if listed {
         RecordSize::Partial(clusters)
     } else {
         RecordSize::Whole(clusters)
-    }
+    };
+    (size, times)
+}
+
+/// The dates in a `$STANDARD_INFORMATION` attribute: the ones Explorer shows and `stat` below
+/// returns. Created@0 and modified@8; the `$MFT` change and last-access times after them are
+/// not kept.
+///
+/// Not the ones in `$FILE_NAME`, which NTFS writes when the name is made and then leaves alone.
+fn standard_times(attr: &[u8]) -> Option<FileTimes> {
+    let v = resident_value(attr)?;
+    (v.len() >= 16).then(|| FileTimes::from_filetime(rd_u64(v, 8), rd_u64(v, 0)))
 }
 
 /// Clamp a cluster count to the `u32` the index stores, flagging the overflow (16 TiB at the
@@ -776,6 +795,62 @@ fn handle_frn(h: *mut c_void) -> Option<u64> {
     (ok != 0).then(|| rd_u64(&info, 8) & FRN_MASK)
 }
 
+/// The size and dates of the file at `path`, if it is still the file `frn`.
+///
+/// Stat'ed BY PATH (the masked FRN is not a valid OpenFileById reference; probe P5).
+/// AllocationSize from the documented API is correct for sparse/compressed (validated on the
+/// T: fixture, unlike the raw MFT field). A fresh handle by path; the volume's own handle is
+/// unrelated. `None` on any failure => fail-soft (the entry stays as it is until the next enum).
+fn stat_path(frn: u64, path: &str, cluster_bytes: u64) -> Option<FileStat> {
+    if cluster_bytes == 0 {
+        return None;
+    }
+    let wide = extended_path(path);
+    // SAFETY: valid NUL-terminated wide path; read-only open, backup semantics.
+    let h = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            // Describe the link, never what it points at. Following one contradicts
+            // `enum_stats`, which reads the reparse point's own record and so reports its
+            // (tiny) allocation, and a junction aimed at a dead network share made this
+            // call wait out the SMB timeout, with the index write lock held.
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut si = [0u8; 24];
+    // FILE_BASIC_INFO: 40 bytes, and aligned for the 64-bit times it starts with.
+    let mut bi = [0u64; 5];
+    // SAFETY: valid handle; each buffer is the size of the struct its class fills.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(h, FILE_STANDARD_INFO, si.as_mut_ptr().cast(), 24) != 0
+            && GetFileInformationByHandleEx(h, FILE_BASIC_INFO, bi.as_mut_ptr().cast(), 40) != 0
+    };
+    // The path came from the index and the file may have been replaced since, by a
+    // different file with the same name, which is a routine thing for a build tree to do
+    // between one journal poll and the next. Sizing `frn` from whatever now answers to that
+    // name would attach a real number to the wrong entry, so the identity is checked.
+    let same = ok && handle_frn(h) == Some(frn);
+    // SAFETY: valid handle from CreateFileW.
+    unsafe { CloseHandle(h) };
+    if !same {
+        return None;
+    }
+    let directory = si[21] != 0;
+    Some(FileStat {
+        // AllocationSize is cluster-aligned
+        size: (!directory).then(|| clamp_clusters(rd_u64(&si, 0) / cluster_bytes)),
+        times: Some(FileTimes::from_filetime(bi[2], bi[0])),
+    })
+}
+
 impl UsnVolume for Win32Volume {
     fn journal_info(&self) -> Result<JournalInfo> {
         let mut out = [0u8; 80]; // USN_JOURNAL_DATA_V2 is 80 bytes (probe P1)
@@ -807,63 +882,16 @@ impl UsnVolume for Win32Volume {
         self.volume_data().map_or(4096, |v| v.bytes_per_cluster)
     }
 
-    fn alloc_clusters(&self, frn: u64, path: &str) -> Option<(u32, bool)> {
-        // Stat the file BY PATH (the masked FRN is not a valid OpenFileById reference; probe P5).
-        // AllocationSize from the documented API is correct for sparse/compressed (validated on the
-        // T: fixture, unlike the raw MFT field). A fresh handle by path; the volume's own handle is
-        // unrelated. All-`None` on any failure => fail-soft (the size stays until the next enum).
-        let cb = self.volume_data()?.bytes_per_cluster as u64;
-        if cb == 0 {
-            return None;
-        }
-        let wide = extended_path(path);
-        // SAFETY: valid NUL-terminated wide path; read-only open, backup semantics.
-        let h = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                ptr::null(),
-                OPEN_EXISTING,
-                // Describe the link, never what it points at. Following one contradicts
-                // `enum_sizes`, which reads the reparse point's own record and so reports its
-                // (tiny) allocation, and a junction aimed at a dead network share made this
-                // call wait out the SMB timeout, with the index write lock held.
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                ptr::null_mut(),
-            )
-        };
-        if h == INVALID_HANDLE_VALUE {
-            return None;
-        }
-        let mut si = [0u8; 24]; // FILE_STANDARD_INFO: AllocationSize@0, EndOfFile@8, ...
-                                // SAFETY: valid handle; buffer >= FILE_STANDARD_INFO; class FileStandardInfo.
-        let ok = unsafe {
-            GetFileInformationByHandleEx(h, FILE_STANDARD_INFO, si.as_mut_ptr().cast(), 24)
-        };
-        // The path came from the index and the file may have been replaced since, by a
-        // different file with the same name, which is a routine thing for a build tree to do
-        // between one journal poll and the next. Sizing `frn` from whatever now answers to that
-        // name would attach a real number to the wrong entry, so the identity is checked.
-        let same = ok != 0 && handle_frn(h) == Some(frn);
-        // SAFETY: valid handle from CreateFileW.
-        unsafe { CloseHandle(h) };
-        if !same {
-            return None;
-        }
-        let clusters = rd_u64(&si, 0) / cb; // AllocationSize is cluster-aligned
-        Some(if clusters > u32::MAX as u64 {
-            (u32::MAX, true)
-        } else {
-            (clusters as u32, false)
-        })
+    fn stat(&self, frn: u64, path: &str) -> Option<FileStat> {
+        stat_path(frn, path, u64::from(self.volume_data()?.bytes_per_cluster))
     }
 
-    fn enum_sizes(&self, sink: &mut dyn FnMut(u64, u32, bool)) -> Result<()> {
+    fn enum_stats(&self, sink: &mut dyn FnMut(u64, FileStat)) -> Result<()> {
         // M5 size pass = the validated probe-A method (data-run cluster counting + fixup). Read
         // $MFT via its own $DATA runs, then per FILE record yield (frn = MFT slot = masked FRN,
-        // allocated_clusters, truncated). Every early return is Ok(()) so a size-read failure is
-        // FAIL-SOFT: the index is already built; du just shows 0 for unsized entries.
+        // allocated_clusters + truncated, dates). Every early return is Ok(()) so a size-read
+        // failure is FAIL-SOFT: the index is already built; du just shows 0 for unsized entries,
+        // and `dm:` / `dc:` leave out the ones without a date.
         let vd = match self.volume_data() {
             Some(v)
                 if v.bytes_per_cluster > 0 && v.bytes_per_frs >= 42 && v.bytes_per_sector > 0 =>
@@ -968,14 +996,17 @@ impl UsnVolume for Win32Volume {
                     let rec = &mut s[o..o + frs];
                     if &rec[0..4] == b"FILE" {
                         apply_fixup(rec, bps);
-                        match record_size(rec) {
+                        let (size, times) = read_record(rec);
+                        match size {
                             RecordSize::Whole(c) => {
-                                let (clusters_u32, truncated) = clamp_clusters(c);
-                                sink(frn, clusters_u32, truncated);
+                                let size = Some(clamp_clusters(c));
+                                sink(frn, FileStat { size, times });
                                 sized += 1;
                             }
                             RecordSize::Partial(c) => {
                                 partial.insert(frn, c);
+                                // Its dates are all here, whatever becomes of its size.
+                                sink(frn, FileStat { size: None, times });
                             }
                             RecordSize::Extension { base, clusters } => {
                                 if clusters > 0 {
@@ -1006,9 +1037,8 @@ impl UsnVolume for Win32Volume {
             );
         } else {
             for (frn, own) in partial {
-                let (clusters_u32, truncated) =
-                    clamp_clusters(own + extra.remove(&frn).unwrap_or(0));
-                sink(frn, clusters_u32, truncated);
+                let size = Some(clamp_clusters(own + extra.remove(&frn).unwrap_or(0)));
+                sink(frn, FileStat { size, times: None });
                 sized += 1;
             }
         }
@@ -1201,7 +1231,7 @@ mod tests {
         attr[4..8].copy_from_slice(&12u32.to_le_bytes()); // length 12; header is 64
         let rec = record(&attr);
 
-        assert_eq!(record_size(&rec), RecordSize::Whole(0));
+        assert_eq!(read_record(&rec).0, RecordSize::Whole(0));
         assert_eq!(super::attributes(&rec).count(), 1);
         assert!(super::unnamed_data_runs(&attr).is_none());
     }
@@ -1236,12 +1266,12 @@ mod tests {
     #[test]
     fn a_base_record_whose_data_moved_out_is_partial_not_a_confident_zero() {
         let base = record(&attribute_list_attr());
-        assert_eq!(record_size(&base), RecordSize::Partial(0));
+        assert_eq!(read_record(&base).0, RecordSize::Partial(0));
 
         // Some files keep part of their runs in the base and move only the overflow.
         let mut both = attribute_list_attr();
         both.extend_from_slice(&data_attr(16));
-        assert_eq!(record_size(&record(&both)), RecordSize::Partial(16));
+        assert_eq!(read_record(&record(&both)).0, RecordSize::Partial(16));
     }
 
     /// An extension record names the base it belongs to. Skipping it, on the grounds that "its
@@ -1253,7 +1283,7 @@ mod tests {
         rec[32..40].copy_from_slice(&0x0001_0000_0000_002Au64.to_le_bytes());
 
         assert_eq!(
-            record_size(&rec),
+            read_record(&rec).0,
             RecordSize::Extension {
                 base: 42,
                 clusters: 32
@@ -1264,7 +1294,120 @@ mod tests {
     /// The ordinary file: one base record, its own runs, no list. Unchanged by all of the above.
     #[test]
     fn a_plain_base_record_still_answers_with_its_own_runs() {
-        assert_eq!(record_size(&record(&data_attr(8))), RecordSize::Whole(8));
+        assert_eq!(read_record(&record(&data_attr(8))).0, RecordSize::Whole(8));
+    }
+
+    /// A `FILETIME` at `secs` since 1970.
+    fn filetime(secs: u64) -> u64 {
+        (secs + 11_644_473_600) * 10_000_000
+    }
+
+    /// A `$STANDARD_INFORMATION` attribute: created, modified, then two dates that are not read.
+    fn standard_information(created: u64, modified: u64) -> Vec<u8> {
+        let mut attr = vec![0u8; 96];
+        attr[0..4].copy_from_slice(&0x10u32.to_le_bytes());
+        attr[4..8].copy_from_slice(&96u32.to_le_bytes());
+        attr[16..20].copy_from_slice(&72u32.to_le_bytes()); // value length
+        attr[20..22].copy_from_slice(&24u16.to_le_bytes()); // value offset
+        for (i, t) in [created, modified, filetime(3), filetime(4)]
+            .iter()
+            .enumerate()
+        {
+            attr[24 + i * 8..32 + i * 8].copy_from_slice(&t.to_le_bytes());
+        }
+        attr
+    }
+
+    /// The dates come off the same walk as the size, from the base record and only from there.
+    #[test]
+    fn the_dates_come_from_standard_information() {
+        let mut attrs = standard_information(filetime(1_700_000_000), filetime(1_700_086_400));
+        attrs.extend_from_slice(&data_attr(8));
+        let (size, times) = read_record(&record(&attrs));
+        assert_eq!(size, RecordSize::Whole(8));
+        assert_eq!(
+            times,
+            Some(FileTimes {
+                modified: 1_700_086_400,
+                created: 1_700_000_000
+            })
+        );
+
+        // A value cut short holds no dates; it does not hold zeros.
+        let mut short = standard_information(filetime(1), filetime(2));
+        short[16..20].copy_from_slice(&15u32.to_le_bytes());
+        assert_eq!(read_record(&record(&short)).1, None);
+        assert_eq!(read_record(&record(&data_attr(8))).1, None);
+    }
+
+    /// An unset date stays "not known". One outside the range is clamped rather than wrapped, or
+    /// a file from 1950 would turn up in 2086.
+    #[test]
+    fn a_filetime_is_clamped_into_the_range_the_index_keeps() {
+        let of = |t| FileTimes::from_filetime(t, 0);
+        assert_eq!(of(0), FileTimes::default());
+        assert_eq!(of(1).modified, 1, "1601");
+        assert_eq!(
+            of(filetime(0)).modified,
+            1,
+            "1970 exactly, which 0 cannot say"
+        );
+        assert_eq!(of(filetime(5) + 9_999_999).modified, 5, "whole seconds");
+        assert_eq!(of(filetime(5_000_000_000)).modified, u32::MAX, "2128");
+        assert_eq!(of(u64::MAX).modified, u32::MAX);
+    }
+
+    /// The live half, against a real file: the dates and the size of what is at the path, and
+    /// nothing at all once something else is. No elevation needed, unlike the volume itself.
+    #[test]
+    fn a_stat_reads_dates_and_size_and_checks_whose_they_are() {
+        use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+        use std::os::windows::io::AsRawHandle;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let dir = std::env::temp_dir().join(format!("ef-stat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.bin");
+        std::fs::write(&path, vec![1u8; 10_000]).unwrap();
+        let f = std::fs::File::options().write(true).open(&path).unwrap();
+        f.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_086_400))
+                .set_created(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+        )
+        .unwrap();
+        let frn = handle_frn(f.as_raw_handle()).unwrap();
+        drop(f);
+
+        let stat = stat_path(frn, path.to_str().unwrap(), 4096).unwrap();
+        assert_eq!(
+            stat.times,
+            Some(FileTimes {
+                modified: 1_700_086_400,
+                created: 1_700_000_000
+            })
+        );
+        let (clusters, truncated) = stat.size.unwrap();
+        assert!((3..=16).contains(&clusters), "10,000 bytes in {clusters}");
+        assert!(!truncated);
+        assert_eq!(stat_path(frn + 1, path.to_str().unwrap(), 4096), None);
+
+        // A directory has dates and no size: `du` would count its index as a file's bytes.
+        let d = std::fs::File::options()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&dir)
+            .unwrap();
+        let stat = stat_path(
+            handle_frn(d.as_raw_handle()).unwrap(),
+            dir.to_str().unwrap(),
+            4096,
+        )
+        .unwrap();
+        assert_eq!(stat.size, None);
+        assert!(stat.times.unwrap().modified > 1_700_086_400);
+        drop(d);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A named `$DATA` (an alternate stream) is not the file's own data, and a resident one has
@@ -1337,6 +1480,59 @@ mod tests {
             already,
             "not prefixed twice"
         );
+    }
+}
+
+#[cfg(test)]
+mod real_volume_tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    /// The two ways a date reaches the index, against each other on a real volume: read raw out
+    /// of the `$MFT` while it is built, and asked of Windows once it is live. An offset that is
+    /// wrong in the first looks like a date all the same, and the unit tests above would have it
+    /// wrong in the same way.
+    ///
+    /// System32, because it is on every machine, is thousands of files, and nobody is writing to
+    /// most of them: what sits in the cache and not yet on the disk is the one honest way for the
+    /// two to differ.
+    #[test]
+    #[ignore = "opens C:, which needs an elevated terminal"]
+    fn the_mft_and_a_stat_agree_on_the_dates() {
+        let vol = Win32Volume::open("C:").unwrap();
+        let mut in_mft = HashMap::new();
+        vol.enum_stats(&mut |frn, stat| {
+            if let Some(times) = stat.times {
+                in_mft.insert(frn, times);
+            }
+        })
+        .unwrap();
+
+        let (mut same, mut different) = (0usize, Vec::new());
+        for entry in std::fs::read_dir(r"C:\Windows\System32").unwrap() {
+            let path = entry.unwrap().path();
+            let Ok(f) = std::fs::File::options()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&path)
+            else {
+                continue;
+            };
+            let frn = handle_frn(f.as_raw_handle()).unwrap();
+            let stat = vol.stat(frn, path.to_str().unwrap()).unwrap();
+            if stat.times == in_mft.get(&frn).copied() {
+                same += 1;
+            } else {
+                different.push((path, stat.times, in_mft.get(&frn).copied()));
+            }
+        }
+        println!(
+            "{} dated, {same} same, different: {different:?}",
+            in_mft.len()
+        );
+        assert!(same > 1_000, "{same} agree");
+        assert!(different.len() * 100 <= same, "{different:?}");
     }
 }
 

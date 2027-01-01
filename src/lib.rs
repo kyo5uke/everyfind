@@ -16,6 +16,7 @@
 //! - [`index`]: string/fold arenas, two-pass build, path reconstruction, search, and live
 //!   USN event apply (`Index::apply_event`).
 //! - [`snapshot`]: bincode persistence of the index + journal cursor (M2).
+//! - [`localtime`]: the machine's time zone, for the dates in a query.
 //! - [`watch`]: live tailing. Enumerate/resume, apply journal changes, recover by
 //!   re-enumeration (M2).
 //! - [`sysinfo`]: current-process memory stats for the `--stats` report.
@@ -47,6 +48,7 @@ pub use everyfind_ipc as ipc;
 pub use everyfind_ipc::config;
 pub mod daemon;
 pub mod index;
+pub mod localtime;
 pub mod search_engine;
 pub mod service;
 pub mod shell;

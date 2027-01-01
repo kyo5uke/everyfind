@@ -32,10 +32,19 @@ pub mod reason {
     /// Data was written over existing data. Allocation can change (sparse, compressed), so it
     /// counts as a size event.
     pub const DATA_OVERWRITE: u32 = 0x0000_0001;
-    /// The reasons that can change a file's *allocated* size, and so the only ones worth a
-    /// stat. Everything else (a security change, a basic-info change, a close, the pre-image
-    /// of a rename) leaves the allocation exactly where it was.
-    pub const SIZE_AFFECTING: u32 = FILE_CREATE | DATA_EXTEND | DATA_TRUNCATION | DATA_OVERWRITE;
+    /// Attributes or timestamps were set. What `git checkout`, an unzip or a copy that keeps
+    /// dates does to a file it has just written.
+    pub const BASIC_INFO_CHANGE: u32 = 0x0000_8000;
+    /// The reasons that can change a file's *allocated* size or its dates, and so the only ones
+    /// worth a stat. Everything else (a security change, a close, the pre-image of a rename)
+    /// leaves both exactly where they were.
+    pub const STAT_AFFECTING: u32 =
+        FILE_CREATE | DATA_EXTEND | DATA_TRUNCATION | DATA_OVERWRITE | BASIC_INFO_CHANGE;
+    /// The reasons that add, remove or rename a name, and so write to the directory holding it:
+    /// its modified date moves. The journal has a record for the file and none for the
+    /// directory.
+    pub const NAMESPACE: u32 =
+        FILE_CREATE | FILE_DELETE | RENAME_OLD_NAME | RENAME_NEW_NAME | HARD_LINK_CHANGE;
     /// A file/dir was deleted. The only reason that removes an entry.
     pub const FILE_DELETE: u32 = 0x0000_0200;
     /// The pre-image of a rename (old name + old parent). **Skipped**: the following
@@ -106,6 +115,47 @@ pub enum JournalError {
     Other(#[from] anyhow::Error),
 }
 
+/// When a file was last written and when it was created, in whole seconds since 1970 (UTC).
+///
+/// `0` is "not known", so a date the volume never gave up cannot pass for an old one. Dates
+/// outside 1970 to 2106 are clamped into it, which keeps them on the right side of every
+/// comparison; `u32` rather than the eight bytes NTFS uses because there is one of these per
+/// entry.
+///
+/// There is no last-access date. Reading a file leaves no trace in the journal, so one kept here
+/// would be wrong a minute after it was read, and say nothing about it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FileTimes {
+    pub modified: u32,
+    pub created: u32,
+}
+
+impl FileTimes {
+    /// From two `FILETIME`s: 100 ns units since 1601. Zero means unset there as well.
+    pub fn from_filetime(modified: u64, created: u64) -> Self {
+        fn secs(t: u64) -> u32 {
+            const FROM_1601_TO_1970: i64 = 11_644_473_600;
+            if t == 0 {
+                return 0;
+            }
+            ((t / 10_000_000) as i64 - FROM_1601_TO_1970).clamp(1, i64::from(u32::MAX)) as u32
+        }
+        Self {
+            modified: secs(modified),
+            created: secs(created),
+        }
+    }
+}
+
+/// What the `$MFT` pass, or a stat of one file, learned about it. A half it does not know is
+/// `None`, and leaves whatever the index had.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileStat {
+    /// Allocated clusters, and whether the true count saturated `u32::MAX` (a > 16 TiB file).
+    pub size: Option<(u32, bool)>,
+    pub times: Option<FileTimes>,
+}
+
 /// A source of MFT records for a single NTFS volume.
 pub trait UsnVolume {
     /// Query the USN journal metadata.
@@ -118,32 +168,40 @@ pub trait UsnVolume {
         None
     }
 
-    /// Bytes per NTFS cluster, for converting the cluster counts from [`enum_sizes`] to bytes.
+    /// Bytes per NTFS cluster, for converting the cluster counts from [`enum_stats`] to bytes.
     /// The real backend reads it from `FSCTL_GET_NTFS_VOLUME_DATA`; the default is the NTFS
     /// default (4096) used by `FakeVolume` and any backend that does not override it.
+    ///
+    /// [`enum_stats`]: Self::enum_stats
     fn cluster_bytes(&self) -> u32 {
         4096
     }
 
-    /// **M5 live size refresh.** The *current* allocated cluster count (+ truncated) of one file,
-    /// or `None` if it cannot be stat'd (deleted in a race, or no size backend). The watch loop
-    /// calls this after applying a create / data-extend / rename so `ef du` stays live without
+    /// **M5 live refresh.** The *current* allocated size and dates of one file, or `None` if it
+    /// cannot be stat'd (deleted in a race, or no size backend). The watch loop calls this after
+    /// applying a create / data-extend / date change so `ef du` and `dm:` stay live without
     /// re-reading the whole MFT. Both the file's `frn` and its reconstructed `path` are supplied:
     /// the real backend stats **by path** (the `frn` we carry is masked to 48 bits, so it is not a
     /// valid `OpenFileById` reference, probe P5), while `FakeVolume` keys off `frn`. Fail-soft:
-    /// `None` leaves the entry's size unchanged until the next full enumeration. Default `None`.
-    fn alloc_clusters(&self, _frn: u64, _path: &str) -> Option<(u32, bool)> {
+    /// `None` leaves the entry unchanged until the next full enumeration. Default `None`.
+    ///
+    /// A directory has dates and no size: what it allocates is its own index, and `du` counts
+    /// files.
+    fn stat(&self, _frn: u64, _path: &str) -> Option<FileStat> {
         None
     }
 
-    /// **M5 size pass.** Yield `(frn, allocated_clusters, truncated)` for every file that carries
-    /// an on-disk size, so the index can attach a size to the matching FRN. `allocated_clusters`
-    /// is the on-disk cluster count (data-run counted: exact for sparse/compressed, probe P19/T:);
-    /// `truncated` is set when the true count saturated `u32::MAX` (a > 16 TiB file). This is an
-    /// **additive, fail-soft** pass: it is keyed by FRN into the already-built index, and a record
-    /// it cannot parse is simply not yielded (that entry keeps size 0). Default no-op: a backend
-    /// without size support (or a caller that skips sizing) leaves every entry at 0.
-    fn enum_sizes(&self, _sink: &mut dyn FnMut(u64, u32, bool)) -> anyhow::Result<()> {
+    /// **M5 size pass.** Yield `(frn, stat)` for every record in the `$MFT`, so the index can
+    /// attach a size and dates to the matching FRN. The size is the on-disk cluster count
+    /// (data-run counted: exact for sparse/compressed, probe P19/T:). The dates come along because
+    /// they sit in the same records, and reading those is the whole cost of the pass. A file may
+    /// be yielded twice, its dates first and its size once every piece of it has been seen.
+    ///
+    /// This is an **additive, fail-soft** pass: it is keyed by FRN into the already-built index,
+    /// and a record it cannot parse is simply not yielded (that entry keeps size 0 and no dates).
+    /// Default no-op: a backend without size support (or a caller that skips sizing) leaves every
+    /// entry that way.
+    fn enum_stats(&self, _sink: &mut dyn FnMut(u64, FileStat)) -> anyhow::Result<()> {
         Ok(())
     }
 

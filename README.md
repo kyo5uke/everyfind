@@ -198,6 +198,7 @@ Functions are conditions in their own right.
 | `ext:rs;toml` | extension is any of them |
 | `file:` `folder:` | one kind only |
 | `size:>1mb` `size:1mb..2mb` `size:large` | allocated size |
+| `dm:today` `dm:>=2024-12-01` `dc:2023..2024` | date modified, date created |
 | `len:<8` `parents:2` `root:` | name length, depth, at the drive root |
 | `empty:` `dupe:` | empty folder / zero-byte file, a name that occurs more than once |
 | `child:cargo.toml` | a directory containing such a child |
@@ -208,9 +209,11 @@ Functions are conditions in their own right.
 
 Numbers take `123 >123 >=123 <123 <=123 =123` and `100..200`. Sizes also take `kb mb gb tb` and `empty tiny small medium large huge gigantic`.
 
+Dates are local time, year first: `2024`, `2024-12`, `2024-12-01`, `2024-12-01T09:30`. There are words for the calendar (`today yesterday thismonth lastmonth thisyear lastyear`) and for counting back from now (`last7days last12hours last30mins last2weeks`). A date means all of the time it names, so `dm:2024-12` is that whole month and `dm:>2024-12` starts when it ends.
+
 What's missing, and what's limited:
 
-- There are no date filters (`dm:` `dc:` `da:`). The MFT *enumeration* the index is built from doesn't return timestamps; reading them means parsing raw MFT records.
+- There is no last-access date (`da:`). Reading a file leaves nothing in the journal, so it would be wrong a minute after the index was built.
 - `size:` is the **allocated** size in whole clusters (the same value `ef du` collects). A one-byte file reports one cluster.
 - `attrib:` knows only the two bits the index carries.
 - File contents aren't in the name index; `ef content <regex>` searches them with a separate engine.
@@ -282,8 +285,8 @@ cost scales with your hardware; the index answers from memory either way.
 
 - The first index comes from enumerating the Master File Table directly (`FSCTL_ENUM_USN_DATA`), the ledger NTFS keeps of every file. Nothing walks a directory, which is why 4.7M files take about 10 seconds on a fast desktop.
 - After that the daemon polls the USN journal (NTFS's record of every change) about once a second and applies creates, deletes, renames, and moves to the index. Idling costs next to nothing. If the journal wraps or breaks, that gets detected and the index is rebuilt from a fresh enumeration.
-- The index holds a filename and a link to its parent per entry, and reconstructs full paths on demand. Around 90–110 MB resident per million files. Search is a case-insensitive parallel substring scan.
-- `ef du` sizes come from `$MFT` itself: allocated cluster counts are read from each file's data runs while indexing, and kept current by the journal tail. That's why aggregating the whole volume is a pure in-memory pass.
+- The index holds a filename and a link to its parent per entry, and reconstructs full paths on demand. Around 100–120 MB resident per million files. Search is a case-insensitive parallel substring scan.
+- `ef du` sizes and the dates behind `dm:` and `dc:` come from `$MFT` itself: allocated cluster counts are read from each file's data runs while indexing, the dates from the same record, and both are kept current by the journal tail. That's why aggregating the whole volume is a pure in-memory pass.
 - Only read FSCTLs are issued through the volume handle; Everyfind never writes to the volume it indexes. Its own state (snapshot, logs) lives in `C:\ProgramData\everyfind`.
 
 ### Why does the indexer need Administrator?

@@ -1,6 +1,6 @@
 //! M5 `ef du`: directory disk-usage aggregation over the resident index.
 //!
-//! Sizes come from the fail-soft [`enum_sizes`](crate::volume::UsnVolume::enum_sizes) pass
+//! Sizes come from the fail-soft [`enum_stats`](crate::volume::UsnVolume::enum_stats) pass
 //! (per-entry allocated **clusters**, keyed by FRN). Because the index holds **one entry per FRN**
 //! (P9), a hardlinked file's size is counted **once**, under its single indexed name's directory,
 //! the correct disk-occupancy semantics that a per-name directory walk (method B) gets wrong. The

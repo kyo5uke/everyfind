@@ -44,6 +44,12 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      # The one ignored test that only reads, so it can run anywhere that is elevated, and the
+      # hosted Windows runners are. It is the only check of the raw `$MFT` parser against a real
+      # volume: the fake one never goes through it.
+      - name: Test (real volume)
+        run: cargo test --lib -- --ignored --nocapture the_mft_and_a_stat_agree_on_the_dates
+
       # The Explorer search engine is a separate workspace (it is a cdylib that links the COM
       # crates the shipped binaries must not), so none of the steps above reach it. It is
       # released alongside ef.exe, so it gets the same three gates.

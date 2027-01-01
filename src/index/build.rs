@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use crate::volume::{UsnVolume, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
+use crate::volume::{FileTimes, UsnVolume, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
 
 use super::arena::StringArena;
 use super::{awaits_size, flags, Entry, Index, ORPHAN_SENTINEL, ROOT_FRN, ROOT_SENTINEL};
@@ -38,17 +38,15 @@ pub fn build_from_volume(vol: &mut dyn UsnVolume, drive: char) -> anyhow::Result
     })?;
     let mut index = b.finish();
 
-    // M5 additive size pass: attach an on-disk allocated size to each FRN. Fail-soft: a size
+    // M5 additive size pass: attach an on-disk allocated size and dates to each FRN. Fail-soft: a size
     // source that yields nothing (default no-op) leaves every entry at 0; the structure above is
     // already complete and correct regardless. Keyed by FRN, so NTFS system metafiles that the
     // size pass sees but ENUM never indexed are dropped (validated on the T: fixture).
     index.cluster_bytes = vol.cluster_bytes();
-    if let Err(e) = vol.enum_sizes(&mut |frn, alloc_clusters, truncated| {
-        index.set_size(frn, alloc_clusters, truncated);
-    }) {
+    if let Err(e) = vol.enum_stats(&mut |frn, stat| index.set_stat(frn, stat)) {
         // Fail-soft: keep the (complete) index; `ef du` shows 0 for unsized files and
         // `ef status` reports the low resolved count. Never fail the build over sizes.
-        tracing::warn!("size pass failed, du sizes unavailable: {e:#}");
+        tracing::warn!("size pass failed, du sizes and dates unavailable: {e:#}");
     }
     // Contig hit map (M6): a bulk build appends names in fold-arena order, so this sort is
     // near-free here; doing it inside the build covers every acquisition path that ends in
@@ -183,6 +181,7 @@ impl Builder {
         // large block that the allocator retains anyway: the opposite of the intent.
 
         let alloc_clusters = vec![0u32; self.entries.len()];
+        let times = vec![FileTimes::default(); self.entries.len()];
         // Every file starts out unmeasured; the size pass that follows the build is what
         // takes them off this count, one `set_size` at a time.
         let unsized_files = self.entries.iter().filter(|e| awaits_size(e.flags)).count();
@@ -196,6 +195,7 @@ impl Builder {
             garbage_bytes: 0,
             dead_entries: 0,
             alloc_clusters,
+            times,
             cluster_bytes: 4096,
             unsized_files,
             by_fold_off: Vec::new(), // filled by rebuild_fold_map in build_from_volume

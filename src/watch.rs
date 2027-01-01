@@ -15,9 +15,9 @@ use anyhow::Result;
 
 use crate::index::{build_from_volume, empty_index, Index};
 use crate::snapshot::{self, Loaded};
-use crate::volume::{reason, JournalError, UsnVolume, FILE_ATTRIBUTE_DIRECTORY};
+use crate::volume::{reason, FileStat, JournalError, UsnVolume};
 
-/// How many files one poll stats for their size.
+/// How many files one poll stats for their size and dates.
 ///
 /// A ceiling, because a bulk operation hands a single drain an unbounded list and every entry
 /// on it is a round trip into the filesystem: without one, a large copy would hold the poll
@@ -31,11 +31,12 @@ pub struct Watched {
     pub journal_id: u64,
     pub next_usn: u64,
     drive: char,
-    /// Files whose allocation may have moved and that no poll has stat'ed yet.
+    /// Files whose allocation or dates may have moved and that no poll has stat'ed yet.
     size_backlog: SizeBacklog,
 }
 
-/// Files waiting for a size stat: oldest first, and each one at most once.
+/// Files waiting for a stat: oldest first, and each one at most once. The same stat answers for
+/// their dates, so directories wait here too; what follows is true of both.
 ///
 /// It exists because a size that is skipped is a size that stays wrong. The journal reports a
 /// change once, so a file dropped from one poll's list is never offered to another, and
@@ -77,18 +78,18 @@ impl SizeBacklog {
     }
 }
 
-/// One file's freshly measured on-disk allocation.
+/// One file's freshly measured on-disk allocation and dates.
 pub struct Measured {
     pub frn: u64,
-    pub clusters: u32,
-    pub truncated: bool,
+    pub stat: FileStat,
 }
 
 /// What one [`sync`](Watched::sync) applied.
 pub struct Applied {
     /// How many journal events were applied.
     pub events: usize,
-    /// Files whose on-disk allocation may have moved, with the path to stat each by. Handed
+    /// Files whose on-disk allocation or dates may have moved, and the directories whose dates
+    /// have, with the path to stat each by. Handed
     /// back rather than stat'ed in place so the caller decides where that I/O runs; see
     /// [`Watched::measure_sizes`].
     pub resized: Vec<(u64, String)>,
@@ -234,9 +235,7 @@ impl Watched {
                     "resumed snapshot is missing its sizes; re-running the size pass"
                 );
                 index.restart_size_pass(vol.cluster_bytes());
-                if let Err(e) = vol.enum_sizes(&mut |frn, clusters, truncated| {
-                    index.set_size(frn, clusters, truncated);
-                }) {
+                if let Err(e) = vol.enum_stats(&mut |frn, stat| index.set_stat(frn, stat)) {
                     tracing::warn!("size pass failed on resume; du sizes stay missing: {e:#}");
                 }
             }
@@ -283,28 +282,31 @@ impl Watched {
         }
 
         let mut applied = 0usize;
-        // Files whose on-disk size may have changed (create / grow / shrink / overwrite) join
-        // the backlog, to be stat'ed after the drain so `ef du` stays live. USN records carry
-        // no size (probe P18), so a single-file stat is the only way to learn the new
-        // allocation.
+        // Files whose on-disk size or dates may have changed (create / grow / shrink / overwrite
+        // / dates set) join the backlog, to be stat'ed after the drain so `ef du` and `dm:` stay
+        // live. USN records carry no size (probe P18) and no file dates, so a single-file stat is
+        // the only way to learn the new ones.
         let (start, jid) = (self.next_usn, self.journal_id);
         let index = &mut self.index;
         let backlog = &mut self.size_backlog;
         let result = vol.read_journal(start, jid, &mut |ev| {
             index.apply_event(ev);
             applied += 1;
-            // Only the reasons that can move the allocation. "Not a delete, not a directory"
+            // Only the reasons that can move the allocation or the dates. "Not a delete"
             // enqueued every touched file (a security change, a close, the discarded
             // pre-image of a rename) and each one costs a path rebuild plus a
             // CreateFileW/GetFileInformationByHandleEx/CloseHandle round trip, all of it
             // under the index write lock. One `cargo build` on the indexed volume is tens of
             // thousands of them, which is seconds of blocked searches on a tool whose premise
             // is a forty-millisecond search.
-            if ev.reason & reason::SIZE_AFFECTING != 0
-                && ev.reason & reason::FILE_DELETE == 0
-                && ev.attributes & FILE_ATTRIBUTE_DIRECTORY == 0
-            {
+            if ev.reason & reason::STAT_AFFECTING != 0 && ev.reason & reason::FILE_DELETE == 0 {
                 backlog.push(ev.frn);
+            }
+            // The directory a name came into or went out of has a new modified date, and this
+            // is the only sign of it: no record of its own follows. One stat per directory per
+            // poll, however many files changed in it.
+            if ev.reason & reason::NAMESPACE != 0 {
+                backlog.push(ev.parent_frn);
             }
         });
         match result {
@@ -372,29 +374,26 @@ impl Watched {
         self.size_backlog.len()
     }
 
-    /// Stat each changed file to learn its new on-disk allocation.
+    /// Stat each changed file to learn its new on-disk allocation and dates.
     ///
     /// Borrows no index, so a caller keeping one behind a lock runs this with the lock
     /// released. That is not a nicety: each entry is a `CreateFileW` +
-    /// `GetFileInformationByHandleEx` x2 + `CloseHandle` through whatever filter drivers are
+    /// `GetFileInformationByHandleEx` x3 + `CloseHandle` through whatever filter drivers are
     /// installed, and one `cargo build` on the indexed volume fills the whole
     /// [`MAX_SIZE_STATS_PER_POLL`] budget on every poll: held exclusively, that is seconds of
     /// blocked searches per second of compiling, on a tool whose premise is a
     /// forty-millisecond search.
     ///
     /// Fail-soft: a file that no longer stats (deleted in the race between the apply and here)
-    /// is simply left out, and keeps whatever size it had until the next full enumeration.
+    /// is simply left out, and keeps whatever size and dates it had until the next full
+    /// enumeration.
     pub fn measure_sizes(vol: &dyn UsnVolume, resized: &[(u64, String)]) -> Vec<Measured> {
         resized
             .iter()
             .filter_map(|(frn, path)| {
                 // Stat by path: the masked FRN is not an `OpenFileById` reference (probe P5).
-                vol.alloc_clusters(*frn, path)
-                    .map(|(clusters, truncated)| Measured {
-                        frn: *frn,
-                        clusters,
-                        truncated,
-                    })
+                vol.stat(*frn, path)
+                    .map(|stat| Measured { frn: *frn, stat })
             })
             .collect()
     }
@@ -403,7 +402,7 @@ impl Watched {
     /// the half that genuinely needs exclusive access.
     pub fn record_sizes(&mut self, measured: &[Measured]) {
         for m in measured {
-            self.index.update_size(m.frn, m.clusters, m.truncated);
+            self.index.update_stat(m.frn, m.stat);
         }
     }
 

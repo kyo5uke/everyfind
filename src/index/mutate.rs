@@ -7,7 +7,9 @@
 //! attributes)`. Only `FILE_DELETE` removes an entry; `RENAME_OLD_NAME` (the pre-image) is
 //! skipped; `HARD_LINK_CHANGE` and non-name reasons (`DATA_*`, ...) are ignored in v1.
 
-use crate::volume::{reason, UsnEvent, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
+use crate::volume::{
+    reason, FileTimes, UsnEvent, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+};
 
 use super::{awaits_size, flags, Entry, Index, ORPHAN_SENTINEL};
 
@@ -150,9 +152,11 @@ impl Index {
                     parent,
                     flags: flag_bits,
                 });
-                // Keep the M5 size column in lockstep with `entries` (new entry -> size 0 until a
-                // live size refresh fills it). INVARIANT: alloc_clusters.len() == entries.len().
+                // Keep the M5 size column and the dates in lockstep with `entries` (new entry ->
+                // size 0 and no dates until a live refresh fills them).
+                // INVARIANT: alloc_clusters.len() == times.len() == entries.len().
                 self.alloc_clusters.push(0);
+                self.times.push(FileTimes::default());
                 if awaits_size(flag_bits) {
                     self.unsized_files += 1;
                 }

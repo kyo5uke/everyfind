@@ -96,6 +96,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_IO",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
+    # Local time <-> UTC for the dates in `dm:` / `dc:`.
+    "Win32_System_Time",
     # M3 named-pipe IPC + ACL: CreateNamedPipeW/ConnectNamedPipe/WaitNamedPipeW live in
     # Win32_System_Pipes; SDDL <-> SECURITY_DESCRIPTOR convert + GetSecurityInfo in
     # Win32_Security_Authorization (probe P14 reads the DACL back).

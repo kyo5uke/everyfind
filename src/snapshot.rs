@@ -22,7 +22,8 @@ const MAGIC: u32 = 0x4e53_6665;
 /// - v3: `sizes_resolved` is gone, and which entries have a size is carried per entry, in
 ///   `flags::SIZED`. A v2 file has that bit clear everywhere, so even with the layout aside
 ///   it would read as an index in which nothing was ever measured.
-const FORMAT_VERSION: u32 = 3;
+/// - v4: `Index` gained `times` (`dm:` / `dc:`).
+const FORMAT_VERSION: u32 = 4;
 
 /// A restored snapshot: the index plus the journal cursor to resume tailing from.
 pub struct Loaded {

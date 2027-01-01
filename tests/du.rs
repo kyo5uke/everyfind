@@ -312,13 +312,17 @@ fn live_created_file_is_sized_on_next_sync() {
     let root = w.index.resolve_path("C:\\").unwrap();
     assert_eq!(w.index.du(root, 1, 10).total_clusters, 0); // nothing sized yet
 
-    // Applies create(30), and names it as a file whose allocation may have moved.
+    // Applies create(30), and names it as a file whose allocation may have moved, with the
+    // directory it went into, whose modified date has.
     let Synced::Applied(a) = w.sync(&mut vol).unwrap() else {
         panic!("the create was not applied");
     };
     assert_eq!(
         a.resized,
-        vec![(30u64, format!("{DRIVE}:\\docs\\new.bin"))],
+        vec![
+            (30u64, format!("{DRIVE}:\\docs\\new.bin")),
+            (10u64, format!("{DRIVE}:\\docs")),
+        ],
         "sync did not hand back the created file to be stat'ed"
     );
     assert_eq!(
@@ -374,8 +378,8 @@ fn a_burst_over_the_poll_budget_is_sized_by_later_polls() {
     );
     assert_eq!(
         stats_per_poll.iter().sum::<usize>(),
-        FILES as usize,
-        "every file is stat'ed, and only once: {stats_per_poll:?}"
+        FILES as usize + 1,
+        "every file is stat'ed, and the directory they are in, and only once: {stats_per_poll:?}"
     );
     assert_eq!(
         w.index.du(root, 1, 10).total_clusters,

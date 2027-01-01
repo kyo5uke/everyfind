@@ -7,12 +7,12 @@
 use std::collections::HashMap;
 
 use super::{
-    reason, JournalError, JournalInfo, RawRecord, UsnEvent, UsnVolume, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT,
+    reason, FileStat, FileTimes, JournalError, JournalInfo, RawRecord, UsnEvent, UsnVolume,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
 };
 
 /// A single fake record. Construct via [`FakeRecord::dir`] / [`FakeRecord::file`],
-/// optionally chaining [`FakeRecord::reparse`] / [`FakeRecord::size`].
+/// optionally chaining [`FakeRecord::reparse`] / [`FakeRecord::size`] / [`FakeRecord::times`].
 #[derive(Debug, Clone)]
 pub struct FakeRecord {
     pub frn: u64,
@@ -20,9 +20,11 @@ pub struct FakeRecord {
     pub name: String,
     pub attributes: u32,
     /// M5 size pass: `Some((allocated_clusters, truncated))` if this record carries a size, so
-    /// [`FakeVolume::enum_sizes`] yields it. `None` = the size pass skipped it (stays 0), which is
+    /// [`FakeVolume::enum_stats`] yields it. `None` = the size pass skipped it (stays 0), which is
     /// how tests exercise the fail-soft "unresolved" case.
     pub size: Option<(u32, bool)>,
+    /// The dates the same pass yields, or `None` for a record it could not read them from.
+    pub times: Option<FileTimes>,
 }
 
 impl FakeRecord {
@@ -34,6 +36,7 @@ impl FakeRecord {
             name: name.to_owned(),
             attributes: FILE_ATTRIBUTE_DIRECTORY,
             size: None,
+            times: None,
         }
     }
 
@@ -45,6 +48,7 @@ impl FakeRecord {
             name: name.to_owned(),
             attributes: 0,
             size: None,
+            times: None,
         }
     }
 
@@ -66,6 +70,13 @@ impl FakeRecord {
     #[must_use]
     pub fn size_truncated(mut self, alloc_clusters: u32) -> Self {
         self.size = Some((alloc_clusters, true));
+        self
+    }
+
+    /// Attach the modified and created dates, in seconds since 1970.
+    #[must_use]
+    pub fn times(mut self, modified: u32, created: u32) -> Self {
+        self.times = Some(FileTimes { modified, created });
         self
     }
 }
@@ -152,10 +163,9 @@ pub struct FakeVolume {
     events: Vec<FakeEvent>,
     journal: JournalInfo,
     cluster_bytes: u32,
-    /// M5 live size refresh: `frn -> (allocated_clusters, truncated)` returned by
-    /// [`alloc_clusters`](UsnVolume::alloc_clusters), so a test can simulate a live-created /
-    /// grown file getting sized after its USN event is applied.
-    live_sizes: HashMap<u64, (u32, bool)>,
+    /// M5 live refresh: what [`stat`](UsnVolume::stat) answers per `frn`, so a test can simulate
+    /// a live-created / grown file getting sized after its USN event is applied.
+    live_stats: HashMap<u64, FileStat>,
 }
 
 impl FakeVolume {
@@ -171,7 +181,7 @@ impl FakeVolume {
                 next_usn: 0,
             },
             cluster_bytes: 4096,
-            live_sizes: HashMap::new(),
+            live_stats: HashMap::new(),
         }
     }
 
@@ -183,10 +193,21 @@ impl FakeVolume {
     }
 
     /// Inject live sizes (`frn -> (allocated_clusters, truncated)`) returned by
-    /// [`alloc_clusters`](UsnVolume::alloc_clusters): the M5 live-size refresh path.
+    /// [`stat`](UsnVolume::stat): the M5 live-size refresh path.
     #[must_use]
     pub fn with_live_sizes(mut self, sizes: impl IntoIterator<Item = (u64, (u32, bool))>) -> Self {
-        self.live_sizes = sizes.into_iter().collect();
+        for (frn, size) in sizes {
+            self.live_stats.entry(frn).or_default().size = Some(size);
+        }
+        self
+    }
+
+    /// Inject live dates (`frn -> (modified, created)`, seconds since 1970) the same way.
+    #[must_use]
+    pub fn with_live_times(mut self, times: impl IntoIterator<Item = (u64, (u32, u32))>) -> Self {
+        for (frn, (modified, created)) in times {
+            self.live_stats.entry(frn).or_default().times = Some(FileTimes { modified, created });
+        }
         self
     }
 
@@ -253,17 +274,21 @@ impl UsnVolume for FakeVolume {
         self.cluster_bytes
     }
 
-    fn enum_sizes(&self, sink: &mut dyn FnMut(u64, u32, bool)) -> anyhow::Result<()> {
+    fn enum_stats(&self, sink: &mut dyn FnMut(u64, FileStat)) -> anyhow::Result<()> {
         for r in &self.records {
-            if let Some((alloc_clusters, truncated)) = r.size {
-                sink(r.frn, alloc_clusters, truncated);
-            }
+            sink(
+                r.frn,
+                FileStat {
+                    size: r.size,
+                    times: r.times,
+                },
+            );
         }
         Ok(())
     }
 
-    fn alloc_clusters(&self, frn: u64, _path: &str) -> Option<(u32, bool)> {
-        self.live_sizes.get(&frn).copied()
+    fn stat(&self, frn: u64, _path: &str) -> Option<FileStat> {
+        self.live_stats.get(&frn).copied()
     }
 
     fn read_journal(
