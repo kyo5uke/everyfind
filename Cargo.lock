@@ -302,7 +302,7 @@ dependencies = [
 
 [[package]]
 name = "everyfind"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "bincode",
@@ -376,9 +376,9 @@ dependencies = [
 
 [[package]]
 name = "grix"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2eb92642c3d3282ba6f9f189979d917bb40fa74b0066112b9010ec90e85ff424"
+checksum = "769d6db7996d40cc735fecea27640bb97db852717ab229f003597f2354dd2791"
 dependencies = [
  "ignore",
  "memchr",

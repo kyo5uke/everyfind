@@ -9,7 +9,7 @@ members = ["ipc"]
 
 [package]
 name = "everyfind"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 rust-version = "1.96"
 description = "Instant filename search for Windows (a terminal Everything), powered by NTFS MFT + USN journal"
@@ -71,7 +71,7 @@ everyfind-ipc = { path = "ipc" }
 # *client only*: the daemon never links it, so name search stays exactly as
 # light as before. Shares the standalone grix index store (%LOCALAPPDATA%\grix),
 # so `ef content` and a grix CLI install reuse one content index per root.
-grix = "0.6"
+grix = "0.6.1"
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 thiserror = "2"
